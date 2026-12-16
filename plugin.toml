@@ -15,3 +15,4 @@ entry = "youtube.luau"
 prefix = "yt"
 glyph = "brand-youtube"
 include_in_global_search = false
+debounce_ms = 180

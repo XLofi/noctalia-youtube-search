@@ -1,1 +1,29 @@
-{}
+{
+  "hint": "Search for a video",
+  "example": "Press Enter to try “{query}”",
+  "loading": "Searching YouTube…",
+  "empty": "No videos found",
+  "tryAnother": "Try another query or press Enter to search in your browser.",
+  "missing": "yt-dlp is not installed",
+  "install": "Install yt-dlp or press Enter to search in your browser.",
+  "failed": "YouTube search failed",
+  "timeout": "YouTube search timed out",
+  "invalid": "Could not read YouTube results",
+  "retry": "Check your connection or press Enter to search in your browser.",
+  "noBrowser": "Install xdg-open to open YouTube links",
+  "copyLink": "Press Enter to copy the search link.",
+  "copied": "Link copied. Paste it into your browser.",
+  "untitled": "Untitled video",
+  "views": {
+    "one": "{count} view",
+    "other": "{count} views"
+  },
+  "compactViews": "{views} views",
+  "age": {
+    "today": "today",
+    "days": "{n}d ago",
+    "weeks": "{n}w ago",
+    "months": "{n}mo ago",
+    "years": "{n}y ago"
+  }
+}

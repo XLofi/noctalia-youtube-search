@@ -2,10 +2,9 @@
 
 local MAX_RESULTS = 5
 
-local activeQuery = ""
-local requestSequence = 0
+local EXAMPLE = "ambient coding"
+local current
 local pendingThumbnails = {}
-local updateResults
 
 local function trim(value)
     return (value:gsub("^%s+", ""):gsub("%s+$", ""))
@@ -29,12 +28,35 @@ local function formatDuration(seconds)
     return string.format("%d:%02d", minutes, remainingSeconds)
 end
 
-local function thumbnailPath(videoId)
-    local pluginDir = noctalia.pluginDir()
-    if pluginDir == nil then
-        return nil, nil
+local function formatViews(count)
+    if type(count) ~= "number" or count < 0 then return nil end
+    if count < 1000 then return noctalia.trp("views", count) end
+    local divisor, unit = 1000, "K"
+    if count >= 999950000 then
+        divisor, unit = 1000000000, "B"
+    elseif count >= 999950 then
+        divisor, unit = 1000000, "M"
     end
-    return pluginDir .. "/cache/youtube/" .. videoId .. ".jpg", pluginDir .. "/cache/youtube"
+    local number = string.format("%.1f", count / divisor):gsub("%.0$", "")
+    return noctalia.tr("compactViews", { views = number .. unit })
+end
+
+local function formatAge(video)
+    local timestamp = video.timestamp
+    if type(timestamp) ~= "number" and type(video.upload_date) == "string" then
+        local y, m, d = video.upload_date:match("^(%d%d%d%d)(%d%d)(%d%d)$")
+        if y then
+            timestamp = os.time({ year = tonumber(y), month = tonumber(m), day = tonumber(d), hour = 0 })
+        end
+    end
+    if type(timestamp) ~= "number" or timestamp <= 0 then return nil end
+    local days = math.floor((os.time() - timestamp) / 86400)
+    if days < 0 then return nil end
+    if days == 0 then return noctalia.tr("age.today") end
+    if days >= 365 then return noctalia.tr("age.years", { n = math.floor(days / 365) }) end
+    if days >= 30 then return noctalia.tr("age.months", { n = math.floor(days / 30) }) end
+    if days >= 7 then return noctalia.tr("age.weeks", { n = math.floor(days / 7) }) end
+    return noctalia.tr("age.days", { n = days })
 end
 
 local function subtitleFor(video)
@@ -42,128 +64,167 @@ local function subtitleFor(video)
     if channel == "" and type(video.uploader) == "string" then
         channel = trim(video.uploader)
     end
+    local parts = {}
+    if channel ~= "" then table.insert(parts, (channel:gsub("%s+", " "))) end
     local duration = formatDuration(video.duration)
-    if channel ~= "" and duration ~= nil then
-        return channel .. " · " .. duration
-    end
-    return channel ~= "" and channel or duration
+    local views = formatViews(video.view_count)
+    local age = formatAge(video)
+    if duration then table.insert(parts, duration) end
+    if views then table.insert(parts, views) end
+    if age then table.insert(parts, age) end
+    return table.concat(parts, " · ")
 end
 
-local function thumbnailFor(videoId, query, videos)
-    local path, directory = thumbnailPath(videoId)
-    if path == nil or directory == nil then
-        return nil
-    end
-    if noctalia.fileExists(path) then
-        return path
-    end
-    if pendingThumbnails[videoId] then
-        return nil
-    end
-
-    local created = noctalia.mkdirAll(directory)
-    if not created then
-        return nil
-    end
-    pendingThumbnails[videoId] = true
-    noctalia.download("https://i.ytimg.com/vi/" .. videoId .. "/hqdefault.jpg", path, function(ok)
-        pendingThumbnails[videoId] = nil
-        if ok and activeQuery == query then
-            updateResults(query, videos)
+-- mqdefault is already 16:9. The launcher's square icon slot contains it
+-- without stretching or the baked-in bars of the 4:3 hqdefault image.
+local function downloadThumbnail(id, path)
+    pendingThumbnails[id] = true
+    local started = noctalia.download("https://i.ytimg.com/vi/" .. id .. "/mqdefault.jpg", path, function(ok)
+        pendingThumbnails[id] = nil
+        -- A later query can reference the same in-flight thumbnail. Only
+        -- update its current row, never republish an older result list.
+        local row = current.byId[id]
+        if ok and row then
+            row.icon = path
+            launcher.setResults(current.query, current.rows)
         end
     end)
-    return nil
+    if not started then pendingThumbnails[id] = nil end
 end
 
-local function errorRow(title, subtitle)
-    return {
-        id = "status",
-        title = title,
-        subtitle = subtitle,
-        glyph = "brand-youtube",
-    }
+local function fallback(request, title, action, glyph)
+    launcher.setResults(request.query, { {
+        id = "search:" .. request.text,
+        title = noctalia.tr(title),
+        subtitle = noctalia.tr(action),
+        glyph = glyph or "alert-triangle",
+    } })
 end
 
-updateResults = function(query, videos)
-    local rows = {}
-    if #videos == 0 then
-        launcher.setResults(query, { errorRow("No YouTube results", "Try a different search.") })
+local function showResults(request, entries)
+    if type(entries) ~= "table" then
+        fallback(request, "invalid", "retry")
+        return
+    end
+    if next(entries) == nil then
+        fallback(request, "empty", "tryAnother", "search-off")
         return
     end
 
-    for _, video in ipairs(videos) do
-        local icon = thumbnailFor(video.id, query, videos)
-        table.insert(rows, {
-            id = "video:" .. video.id,
-            title = video.title,
-            subtitle = subtitleFor(video),
-            glyph = icon and nil or "brand-youtube",
-            icon = icon,
-        })
+    local directory = noctalia.pluginDir() .. "/cache/youtube"
+    for _, video in ipairs(entries) do
+        local id = type(video) == "table" and video.id
+        if type(id) == "string" and id:match("^[A-Za-z0-9_-]+$") and not request.byId[id] then
+            local title = type(video.title) == "string" and trim(video.title) or ""
+            local row = {
+                id = "video:" .. id,
+                title = title ~= "" and title:gsub("%s+", " ") or noctalia.tr("untitled"),
+                subtitle = subtitleFor(video),
+                glyph = "brand-youtube",
+            }
+            request.byId[id] = row
+            table.insert(request.rows, row)
+            if #request.rows == MAX_RESULTS then break end
+        end
     end
-    launcher.setResults(query, rows)
+    if #request.rows == 0 then
+        fallback(request, "invalid", "retry")
+        return
+    end
+    local created
+    for id, row in pairs(request.byId) do
+        if not pendingThumbnails[id] then
+            local path = directory .. "/" .. id .. ".mq.jpg"
+            if noctalia.fileExists(path) then
+                row.icon = path
+            else
+                if created == nil then created = noctalia.mkdirAll(directory) end
+                if created then downloadThumbnail(id, path) end
+            end
+        end
+    end
+    launcher.setResults(request.query, request.rows)
+end
+
+local function browser()
+    if noctalia.commandExists("xdg-open") then return "xdg-open" end
+    if noctalia.commandExists("gio") then return "gio open" end
+    return nil
 end
 
 function onQuery(query)
     local text = trim(query)
-    activeQuery = query
-    requestSequence += 1
-    local sequence = requestSequence
-
+    local request = { query = query, text = text, rows = {}, byId = {} }
+    current = request
     if text == "" then
-        launcher.setResults(query, {})
+        launcher.setResults(query, { {
+            id = "hint",
+            title = noctalia.tr("hint"),
+            subtitle = noctalia.tr("example", { query = EXAMPLE }),
+            glyph = "brand-youtube",
+            query = EXAMPLE,
+        } })
+        return
+    end
+    if not browser() then
+        fallback(request, "noBrowser", "copyLink", "package-off")
         return
     end
     if not noctalia.commandExists("yt-dlp") then
-        launcher.setResults(query, { errorRow("yt-dlp is not installed", "Install yt-dlp to search YouTube.") })
+        fallback(request, "missing", "install", "package-off")
         return
     end
 
-    launcher.setResults(query, { errorRow("Searching YouTube…", text) })
-    local command = "yt-dlp --ignore-config --no-warnings --flat-playlist --dump-single-json "
-        .. shellQuote("ytsearch" .. MAX_RESULTS .. ":" .. text)
+    local command = "yt-dlp --ignore-config --no-warnings --flat-playlist --dump-single-json"
+        .. " --extractor-args youtubetab:approximate_date " .. shellQuote("ytsearch" .. MAX_RESULTS .. ":" .. text)
+    local searching = true
     local started = noctalia.runAsync(command, function(result)
-        if sequence ~= requestSequence or activeQuery ~= query then
+        if current ~= request then return end
+        searching = false
+        if result.timedOut or result.exitCode ~= 0 then
+            fallback(request, result.timedOut and "timeout" or "failed", "retry")
             return
         end
-        if result.exitCode ~= 0 or result.timedOut then
-            launcher.setResults(query, { errorRow("YouTube search failed", "yt-dlp could not retrieve results.") })
-            return
-        end
-
         local payload = noctalia.json.decode(result.stdout or "")
-        local source = type(payload) == "table" and payload.entries or nil
-        if type(source) ~= "table" then
-            launcher.setResults(query, { errorRow("YouTube search failed", "yt-dlp returned an unexpected response.") })
-            return
-        end
-
-        local videos = {}
-        local seen = {}
-        for _, video in ipairs(source) do
-            local id = type(video.id) == "string" and video.id or nil
-            if id ~= nil and id:match("^[A-Za-z0-9_-]+$") and not seen[id] then
-                seen[id] = true
-                table.insert(videos, {
-                    id = id,
-                    title = type(video.title) == "string" and video.title or "Untitled video",
-                    channel = video.channel,
-                    uploader = video.uploader,
-                    duration = video.duration,
-                })
-            end
-        end
-        updateResults(query, videos)
+        showResults(request, type(payload) == "table" and payload.entries)
     end, 15000)
     if not started then
-        launcher.setResults(query, { errorRow("YouTube search failed", "Could not start yt-dlp.") })
+        fallback(request, "failed", "retry")
+        return
     end
+
+    -- Launcher providers have no timer callback. Delay only the indicator,
+    -- never the search itself, and clear the previous query's actions now.
+    launcher.setResults(query, {})
+    local function showLoading()
+        if current == request and searching then
+            launcher.setResults(query, { {
+                id = "loading",
+                title = noctalia.tr("loading"),
+                glyph = "loader",
+                query = query,
+            } })
+        end
+    end
+    if not noctalia.runAsync("sleep 0.15", showLoading) then showLoading() end
 end
 
 function onActivate(id)
     local videoId = id:match("^video:([A-Za-z0-9_-]+)$")
-    if videoId == nil then
+    local search = id:match("^search:(.+)$")
+    local url
+    if videoId then
+        url = "https://www.youtube.com/watch?v=" .. videoId .. "&autoplay=1"
+    elseif search then
+        url = "https://www.youtube.com/results?search_query=" .. noctalia.string.urlEncode(search)
+    else
         return
     end
-    noctalia.runAsync("xdg-open " .. shellQuote("https://www.youtube.com/watch?v=" .. videoId .. "&autoplay=1") .. " >/dev/null 2>&1")
+    local opener = browser()
+    if opener and noctalia.runAsync(opener .. " " .. shellQuote(url) .. " >/dev/null 2>&1") then return end
+    if noctalia.copyToClipboard(url, "text/plain") then
+        noctalia.notify("YouTube", noctalia.tr("copied"))
+    else
+        noctalia.notifyError("YouTube", noctalia.tr("noBrowser"))
+    end
 end
